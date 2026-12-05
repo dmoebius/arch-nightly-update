@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly unattended system update (Arch Nightly Update)
+
+[Timer]
+OnCalendar=*-*-* 03:00
+RandomizedDelaySec=30min
+# Catch up at next boot if the machine was off at night.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

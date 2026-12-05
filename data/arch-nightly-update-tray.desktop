@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Arch Nightly Update
+Comment=Shows the result of the automatic nightly system update
+Comment[de]=Zeigt das Ergebnis des automatischen nächtlichen System-Updates
+Exec=arch-nightly-update-tray
+Icon=system-software-update
+Categories=System;
+OnlyShowIn=KDE;

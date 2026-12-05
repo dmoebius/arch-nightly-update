@@ -1,0 +1,12 @@
+post_install() {
+  # Enable the nightly timer. "start" fails harmlessly in a chroot.
+  systemctl enable arch-nightly-update.timer
+  systemctl start arch-nightly-update.timer 2>/dev/null || true
+  echo ">> arch-nightly-update: the system will now be updated every night."
+  echo ">> Start \"Arch Nightly Update\" once from the KDE application menu"
+  echo ">> (arch-nightly-update-tray); it adds itself to the autostart."
+}
+
+pre_remove() {
+  systemctl disable --now arch-nightly-update.timer 2>/dev/null || true
+}

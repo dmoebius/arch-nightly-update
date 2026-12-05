@@ -1,0 +1,307 @@
+#!/usr/bin/python3
+"""arch-nightly-update-run: unattended system update for Arch Linux.
+
+Runs as root from arch-nightly-update.service (triggered nightly by arch-nightly-update.timer).
+Never asks questions: on any problem it stops immediately and records the
+problem in STATE_DIR/status.json, which the desktop tray app picks up.
+
+Status file format (all keys always present after a finished run):
+  run_id    unique id of the run (ISO timestamp of start)
+  started / finished   ISO timestamps
+  state     running | ok | blocked | error
+  code      machine-readable reason (see RESULT CODES below)
+  params    parameters for the message belonging to `code`
+  hints     list of {code, params}: non-fatal things the user should know
+
+RESULT CODES
+  ok:      updated, up_to_date
+  blocked: news                (new Arch News must be read first)
+  error:   news_fetch_failed, pacman_locked, pacman_failed, aur_failed, internal
+HINT CODES
+  reboot, pacnew, yay_missing
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+# The ARCH_NIGHTLY_UPDATE_* environment overrides exist for the test suite only.
+ENV = os.environ.get
+STATE_DIR = Path(ENV("ARCH_NIGHTLY_UPDATE_STATE_DIR", "/var/lib/arch-nightly-update"))
+CONFIG_FILE = Path(ENV("ARCH_NIGHTLY_UPDATE_CONFIG", "/etc/arch-nightly-update.conf"))
+NEWS_URL = ENV("ARCH_NIGHTLY_UPDATE_NEWS_URL", "https://archlinux.org/feeds/news/")
+PACMAN_CMD = shlex.split(ENV("ARCH_NIGHTLY_UPDATE_PACMAN", "pacman"))
+PACMAN_LOCK = Path(ENV("ARCH_NIGHTLY_UPDATE_PACMAN_LOCK", "/var/lib/pacman/db.lck"))
+ETC_DIR = Path(ENV("ARCH_NIGHTLY_UPDATE_ETC", "/etc"))
+MODULES_DIR = Path(ENV("ARCH_NIGHTLY_UPDATE_MODULES", "/usr/lib/modules"))
+BUILD_HOME = STATE_DIR / "build"
+# yay refuses to run as root, so AUR packages are built by the unprivileged
+# system user "arch-nightly-update", which may run pacman via sudo (see sudoers file).
+AUR_CMD = shlex.split(ENV(
+    "ARCH_NIGHTLY_UPDATE_AUR_CMD",
+    f"runuser -u arch-nightly-update -- env -C {BUILD_HOME} HOME={BUILD_HOME} yay",
+))
+
+STATUS_FILE = STATE_DIR / "status.json"
+LOG_FILE = STATE_DIR / "last-run.log"
+NEWS_SEEN_FILE = STATE_DIR / "news-seen.json"
+
+PACMAN_LOCK_WAIT = int(ENV("ARCH_NIGHTLY_UPDATE_LOCK_WAIT", "1800"))  # seconds
+COMMAND_TIMEOUT = 4 * 3600  # seconds per pacman / yay call
+
+YAY_ARGS = [
+    "-Sua", "--noconfirm", "--color", "never",
+    "--answerclean", "None", "--answerdiff", "None",
+    "--answeredit", "None", "--answerupgrade", "None",
+    "--removemake", "--cleanafter",
+]
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.chmod(0o644)
+    tmp.replace(path)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def read_config():
+    """Parse /etc/arch-nightly-update.conf (simple KEY=value lines)."""
+    cfg = {"AUR": "true"}
+    try:
+        for line in CONFIG_FILE.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if "=" in line:
+                key, value = line.split("=", 1)
+                cfg[key.strip().upper()] = value.strip().strip("\"'")
+    except OSError:
+        pass
+    return {"aur": cfg["AUR"].lower() in ("1", "true", "yes", "on")}
+
+
+class Log:
+    """Writes to the per-run log file and to stdout (-> journal)."""
+
+    def __init__(self, path):
+        self.file = open(path, "w", buffering=1, encoding="utf-8", errors="replace")
+        os.chmod(path, 0o644)
+
+    def __call__(self, msg=""):
+        self.file.write(msg + "\n")
+        print(msg, flush=True)
+
+    def section(self, title):
+        self(f"\n==> [{datetime.now():%H:%M:%S}] {title}")
+
+
+def run(cmd, log):
+    """Run a command non-interactively, streaming its output to the log."""
+    log("$ " + shlex.join(cmd))
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace",
+        )
+    except OSError as e:
+        log(f"Cannot start command: {e}")
+        return 127
+    killer = threading.Timer(COMMAND_TIMEOUT, proc.kill)
+    killer.start()
+    try:
+        for line in proc.stdout:
+            log(line.rstrip("\n"))
+        rc = proc.wait()
+    finally:
+        killer.cancel()
+    log(f"(exit code {rc})")
+    return rc
+
+
+# --------------------------------------------------------------------- news --
+
+def fetch_news():
+    """Return the Arch News feed items as list of {title, link, date}."""
+    with urllib.request.urlopen(NEWS_URL, timeout=30) as resp:
+        root = ET.fromstring(resp.read())
+    return [
+        {
+            "title": (item.findtext("title") or "").strip(),
+            "link": (item.findtext("link") or "").strip(),
+            "date": (item.findtext("pubDate") or "").strip(),
+        }
+        for item in root.iter("item")
+    ]
+
+
+def check_news(log, ack):
+    """Return a result dict if the update must not proceed, else None."""
+    log.section("Checking Arch News")
+    try:
+        items = fetch_news()
+    except Exception as e:  # network, HTTP or XML error
+        log(f"Could not fetch Arch News from {NEWS_URL}: {e}")
+        return result("error", "news_fetch_failed", url=NEWS_URL)
+
+    seen = read_json(NEWS_SEEN_FILE, None)
+    if seen is None:
+        # First run ever: old news are not interesting.
+        log("First run: marking all current news as read.")
+        seen = [i["link"] for i in items]
+    if ack:
+        # Only acknowledge what the user was actually shown.
+        shown = read_json(STATUS_FILE, {}).get("params", {}).get("items", [])
+        log(f"User acknowledged {len(shown)} news item(s).")
+        seen += [i["link"] for i in shown]
+    write_json(NEWS_SEEN_FILE, sorted(set(seen)))
+
+    new = [i for i in items if i["link"] not in seen]
+    if not new:
+        log("No unread news.")
+        return None
+    log("Unread Arch News - the update is postponed until they are read:")
+    for i in new:
+        log(f"  * {i['title']} ({i['date']})\n    {i['link']}")
+    return result("blocked", "news", items=new)
+
+
+# --------------------------------------------------------------- packages --
+
+def installed_packages():
+    out = subprocess.run(PACMAN_CMD + ["-Q"], capture_output=True, text=True).stdout
+    return dict(line.split(maxsplit=1) for line in out.splitlines() if " " in line)
+
+
+def wait_for_pacman_lock(log):
+    deadline = time.monotonic() + PACMAN_LOCK_WAIT
+    if PACMAN_LOCK.exists():
+        log(f"{PACMAN_LOCK} exists, waiting up to {PACMAN_LOCK_WAIT}s ...")
+    while PACMAN_LOCK.exists():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(10)
+    return True
+
+
+def collect_hints(aur_enabled):
+    hints = []
+    if aur_enabled and not shutil.which(AUR_CMD[-1]):
+        hints.append({"code": "yay_missing", "params": {}})
+    if MODULES_DIR.is_dir() and not (MODULES_DIR / platform.release()).exists():
+        hints.append({"code": "reboot", "params": {"kernel": platform.release()}})
+    pacnew = []
+    for dirpath, _dirs, files in os.walk(ETC_DIR, onerror=lambda e: None):
+        pacnew += [os.path.join(dirpath, f) for f in files if f.endswith(".pacnew")]
+    if pacnew:
+        hints.append({"code": "pacnew", "params": {"files": sorted(pacnew)}})
+    return hints
+
+
+def result(state, code, **params):
+    return {"state": state, "code": code, "params": params}
+
+
+def update(log, ack_news):
+    cfg = read_config()
+
+    blocked = check_news(log, ack_news)
+    if blocked:
+        return blocked
+
+    log.section("Waiting for the pacman database lock")
+    if not wait_for_pacman_lock(log):
+        log("Package database is still locked - giving up.")
+        return result("error", "pacman_locked", lock=str(PACMAN_LOCK))
+
+    before = installed_packages()
+
+    log.section("Updating repository packages (pacman -Syu)")
+    if run(PACMAN_CMD + ["-Syu", "--noconfirm", "--color", "never"], log) != 0:
+        return result("error", "pacman_failed")
+
+    if not cfg["aur"]:
+        log.section("AUR support is disabled in /etc/arch-nightly-update.conf")
+    elif not shutil.which(AUR_CMD[-1]):
+        log.section("yay is not installed - skipping AUR packages")
+    else:
+        log.section("Updating AUR packages (yay -Sua)")
+        if run(AUR_CMD + YAY_ARGS, log) != 0:
+            return result("error", "aur_failed")
+
+    after = installed_packages()
+    updated = sum(1 for name, ver in after.items() if before.get(name) != ver)
+    if updated:
+        return result("ok", "updated", count=updated)
+    return result("ok", "up_to_date")
+
+
+# ------------------------------------------------------------------- main --
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--ack-news", action="store_true",
+                        help="mark the news shown by the last run as read, then update")
+    args = parser.parse_args()
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another arch-nightly-update run is in progress.", file=sys.stderr)
+        return 0
+
+    started = now()
+    previous = read_json(STATUS_FILE, {})
+    status = {"run_id": started, "started": started, "finished": None,
+              "state": "running", "code": "running", "params": {},
+              "hints": []}
+    if args.ack_news:
+        # keep the shown news available to check_news()
+        status["params"] = previous.get("params", {}) if previous.get("code") == "news" else {}
+    write_json(STATUS_FILE, status)
+
+    log = Log(LOG_FILE)
+    log(f"arch-nightly-update run started {started}")
+    aur_enabled = True
+    try:
+        aur_enabled = read_config()["aur"]
+        res = update(log, args.ack_news)
+    except Exception:
+        log(traceback.format_exc())
+        res = result("error", "internal")
+
+    status.update(res)
+    status["hints"] = collect_hints(aur_enabled)
+    status["finished"] = now()
+    for h in status["hints"]:
+        log(f"Hint: {h['code']} {json.dumps(h['params'])}")
+    log.section(f"Finished: {status['state']} ({status['code']})")
+    write_json(STATUS_FILE, status)
+    return 1 if status["state"] == "error" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

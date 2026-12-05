@@ -1,0 +1,2 @@
+# Unprivileged user that builds AUR packages with yay (yay refuses to run as root).
+u arch-nightly-update - "Arch Nightly Update AUR build user" /var/lib/arch-nightly-update/build /usr/bin/nologin

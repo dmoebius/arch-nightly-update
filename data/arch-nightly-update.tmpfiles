@@ -1,0 +1,2 @@
+d /var/lib/arch-nightly-update       0755 root         root         -
+d /var/lib/arch-nightly-update/build 0750 arch-nightly-update arch-nightly-update -

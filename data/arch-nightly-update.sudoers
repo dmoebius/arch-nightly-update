@@ -1,0 +1,2 @@
+# yay (running as the build user "arch-nightly-update") installs built packages via sudo pacman.
+arch-nightly-update ALL=(root) NOPASSWD: /usr/bin/pacman

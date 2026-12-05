@@ -1,0 +1,321 @@
+#!/usr/bin/python3
+"""arch-nightly-update-tray: KDE system tray companion for arch-nightly-update.
+
+Shows the result of the last unattended update run (written by the system
+service to /var/lib/arch-nightly-update/status.json), notifies the user once per
+run about problems, and shows the log of the last run on request.
+"""
+
+import fcntl
+import html
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import QProcess, QTimer, Qt
+from PyQt6.QtGui import QAction, QFont, QIcon
+from PyQt6.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QLabel, QMenu, QPlainTextEdit,
+    QPushButton, QSystemTrayIcon, QVBoxLayout,
+)
+
+APP_NAME = "Arch Nightly Update"
+STATE_DIR = Path(os.environ.get("ARCH_NIGHTLY_UPDATE_STATE_DIR", "/var/lib/arch-nightly-update"))
+STATUS_FILE = STATE_DIR / "status.json"
+LOG_FILE = STATE_DIR / "last-run.log"
+DESKTOP_FILE = Path("/usr/share/applications/arch-nightly-update-tray.desktop")
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+NOTIFIED_FILE = XDG_STATE / "arch-nightly-update" / "notified"
+POLL_MS = 3000
+
+# ------------------------------------------------------------------- i18n --
+
+GERMAN = {
+    "Arch Nightly Update has not run yet": "Arch Nightly Update ist noch nicht gelaufen",
+    "Update in progress …": "Update läuft …",
+    "System is up to date": "System ist aktuell",
+    "{count} packages updated": "{count} Pakete aktualisiert",
+    "{count} new Arch News – please read them; the update is paused until then":
+        "{count} neue Arch News – bitte lesen; bis dahin pausiert das Update",
+    "Could not fetch Arch News – update was not started":
+        "Arch News konnten nicht abgerufen werden – Update wurde nicht gestartet",
+    "Package database is locked by another process – update was not started":
+        "Paketdatenbank ist durch einen anderen Prozess gesperrt – Update wurde nicht gestartet",
+    "System update failed – manual intervention required":
+        "System-Update fehlgeschlagen – manueller Eingriff nötig",
+    "AUR update failed – manual intervention required":
+        "AUR-Update fehlgeschlagen – manueller Eingriff nötig",
+    "Internal error in the updater": "Interner Fehler im Updater",
+    "Reboot required (new kernel)": "Neustart erforderlich (neuer Kernel)",
+    "{count} .pacnew files need to be merged": "{count} .pacnew-Dateien müssen zusammengeführt werden",
+    "yay is not installed – AUR packages were not updated":
+        "yay ist nicht installiert – AUR-Pakete wurden nicht aktualisiert",
+    "Last run: {time}": "Letzter Lauf: {time}",
+    "Details": "Details",
+    "Show details": "Details anzeigen",
+    "Update now": "Jetzt aktualisieren",
+    "News read – update now": "News gelesen – jetzt aktualisieren",
+    "Quit": "Beenden",
+    "Close": "Schließen",
+    "Log of the last run": "Protokoll des letzten Laufs",
+    "(no log available)": "(kein Protokoll vorhanden)",
+}
+
+
+def _is_german():
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(var)
+        if value:
+            return value.startswith("de")
+    return False
+
+
+LANG_TABLE = GERMAN if _is_german() else {}
+
+
+def tr(text, **kw):
+    return LANG_TABLE.get(text, text).format(**kw)
+
+
+# ----------------------------------------------------------------- status --
+
+MESSAGES = {
+    "running": "Update in progress …",
+    "up_to_date": "System is up to date",
+    "updated": "{count} packages updated",
+    "news": "{count} new Arch News – please read them; the update is paused until then",
+    "news_fetch_failed": "Could not fetch Arch News – update was not started",
+    "pacman_locked": "Package database is locked by another process – update was not started",
+    "pacman_failed": "System update failed – manual intervention required",
+    "aur_failed": "AUR update failed – manual intervention required",
+    "internal": "Internal error in the updater",
+    "reboot": "Reboot required (new kernel)",
+    "pacnew": "{count} .pacnew files need to be merged",
+    "yay_missing": "yay is not installed – AUR packages were not updated",
+}
+
+
+def message(code, params):
+    params = dict(params)
+    for key in ("items", "files"):
+        if key in params:
+            params["count"] = len(params[key])
+    return tr(MESSAGES.get(code, code), **params)
+
+
+def load_status():
+    try:
+        return json.loads(STATUS_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def summary_lines(status):
+    """Main message followed by hint messages."""
+    if not status:
+        return [tr("Arch Nightly Update has not run yet")]
+    lines = [message(status["code"], status.get("params", {}))]
+    lines += [message(h["code"], h.get("params", {})) for h in status.get("hints", [])]
+    return lines
+
+
+def needs_attention(status):
+    return bool(status) and status["state"] != "running" and (
+        status["state"] in ("error", "blocked") or status.get("hints"))
+
+
+def icon_for(status):
+    if not status:
+        name = "update-none"
+    elif status["state"] == "running":
+        name = "update-busy"
+    elif status["state"] == "error":
+        name = "update-high"
+    elif status["state"] == "blocked" or status.get("hints"):
+        name = "update-medium"
+    else:
+        name = "update-none"
+    return QIcon.fromTheme(name, QIcon.fromTheme("system-software-update"))
+
+
+def start_service(unit):
+    # Allowed without password for local wheel users by the shipped polkit rule.
+    QProcess.startDetached("systemctl", ["start", "--no-block", unit])
+
+
+# ---------------------------------------------------------- details window --
+
+class DetailsWindow(QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon.fromTheme("system-software-update"))
+        self.resize(900, 600)
+
+        self.summary = QLabel()
+        self.summary.setTextFormat(Qt.TextFormat.RichText)
+        self.summary.setOpenExternalLinks(True)
+        self.summary.setWordWrap(True)
+        self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log.setFont(QFont("monospace"))
+
+        buttons = QDialogButtonBox()
+        self.ack_button = QPushButton(tr("News read – update now"))
+        self.ack_button.clicked.connect(lambda: start_service("arch-nightly-update-news-ack.service"))
+        self.update_button = QPushButton(tr("Update now"))
+        self.update_button.clicked.connect(lambda: start_service("arch-nightly-update.service"))
+        buttons.addButton(self.ack_button, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(self.update_button, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(tr("Close"), QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.rejected.connect(self.hide)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.summary)
+        layout.addWidget(QLabel(tr("Log of the last run") + ":"))
+        layout.addWidget(self.log)
+        layout.addWidget(buttons)
+
+    def refresh(self, status):
+        lines = summary_lines(status)
+        news = bool(status) and status["code"] == "news"
+        parts = [f"<b>{html.escape(lines[0])}</b>"]
+        if news:
+            parts += [f'• <a href="{html.escape(i["link"])}">{html.escape(i["title"])}</a>'
+                      for i in status["params"]["items"]]
+        parts += [html.escape(line) for line in lines[1:]]
+        if status and status.get("finished"):
+            parts.append(tr("Last run: {time}", time=status["finished"].replace("T", " ")))
+        self.summary.setText("<br>".join(parts))
+
+        running = bool(status) and status["state"] == "running"
+        self.ack_button.setVisible(news)
+        self.update_button.setVisible(not news)
+        self.update_button.setEnabled(not running)
+
+        try:
+            text = LOG_FILE.read_text(errors="replace")
+        except OSError:
+            text = tr("(no log available)")
+        if text != self.log.toPlainText():
+            self.log.setPlainText(text)
+            bar = self.log.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+
+# ------------------------------------------------------------------- tray --
+
+class Tray(QSystemTrayIcon):
+    def __init__(self):
+        super().__init__()
+        self.status = None
+        self.mtime = None
+        self.notifications = []
+        self.details = DetailsWindow()
+
+        menu = QMenu()
+        for text, slot in ((tr("Show details"), self.show_details),
+                           (tr("Update now"), lambda: start_service("arch-nightly-update.service")),
+                           (tr("Quit"), QApplication.quit)):
+            action = QAction(text, menu)
+            action.triggered.connect(slot)
+            menu.addAction(action)
+        self.menu = menu
+        self.setContextMenu(menu)
+        self.activated.connect(self.on_activated)
+
+        self.timer = QTimer(interval=POLL_MS, timeout=self.poll)
+        self.timer.start()
+        self.poll(force=True)
+        self.show()
+
+    def on_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_details()
+
+    def show_details(self):
+        self.details.refresh(self.status)
+        self.details.show()
+        self.details.raise_()
+        self.details.activateWindow()
+
+    def poll(self, force=False):
+        try:
+            mtime = STATUS_FILE.stat().st_mtime
+        except OSError:
+            mtime = None
+        if force or mtime != self.mtime:
+            self.mtime = mtime
+            self.status = load_status()
+            self.setIcon(icon_for(self.status))
+            self.setToolTip(APP_NAME + "\n" + "\n".join(summary_lines(self.status)))
+            self.maybe_notify()
+        if self.details.isVisible():
+            self.details.refresh(self.status)
+
+    def maybe_notify(self):
+        """Notify once per finished run that needs the user's attention."""
+        if not needs_attention(self.status):
+            return
+        run_id = self.status["run_id"]
+        try:
+            if NOTIFIED_FILE.read_text().strip() == run_id:
+                return
+        except OSError:
+            pass
+        NOTIFIED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        NOTIFIED_FILE.write_text(run_id + "\n")
+
+        lines = summary_lines(self.status)
+        proc = QProcess(self)
+        proc.finished.connect(lambda *_: self.on_notification_closed(proc))
+        proc.start("notify-send", [
+            "--app-name", APP_NAME,
+            "--icon", "system-software-update",
+            "--urgency", "critical" if self.status["state"] == "error" else "normal",
+            "--action", "details=" + tr("Details"),
+            lines[0], "\n".join(lines[1:]),
+        ])
+        self.notifications.append(proc)
+
+    def on_notification_closed(self, proc):
+        if bytes(proc.readAllStandardOutput()).decode().strip() == "details":
+            self.show_details()
+        self.notifications.remove(proc)
+        proc.deleteLater()
+
+
+def ensure_autostart():
+    target = XDG_CONFIG / "autostart" / DESKTOP_FILE.name
+    if not target.exists() and DESKTOP_FILE.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DESKTOP_FILE, target)
+
+
+def main():
+    # single instance per user session
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+    lock = open(runtime / "arch-nightly-update-tray.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("arch-nightly-update-tray is already running.", file=sys.stderr)
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("arch-nightly-update-tray")
+    app.setApplicationDisplayName(APP_NAME)
+    app.setDesktopFileName("arch-nightly-update-tray")
+    app.setQuitOnLastWindowClosed(False)
+    ensure_autostart()
+    tray = Tray()  # noqa: F841 (keep reference)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

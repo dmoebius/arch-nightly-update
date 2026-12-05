@@ -1,0 +1,23 @@
+# Maintainer: Dirk Möbius
+pkgname=arch-nightly-update
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Unattended nightly system update (repos + AUR via yay) with KDE tray notifications"
+arch=('any')
+url="https://github.com/CHANGEME/arch-nightly-update"
+license=('MIT')
+depends=('python' 'python-pyqt6' 'libnotify' 'polkit' 'sudo' 'systemd' 'util-linux' 'yay')
+backup=('etc/arch-nightly-update.conf')
+install=arch-nightly-update.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -m py_compile src/arch-nightly-update-run src/arch-nightly-update-tray
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make DESTDIR="$pkgdir" install
+}

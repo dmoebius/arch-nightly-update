@@ -1,0 +1,13 @@
+[Unit]
+Description=Arch Nightly Update: mark shown Arch News as read, then update
+Documentation=file:///usr/share/doc/arch-nightly-update/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Block shutdown/suspend while pacman is running.
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown:sleep --who="Arch Nightly Update" --why="System update in progress" --mode=block /usr/lib/arch-nightly-update/arch-nightly-update-run --ack-news
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
