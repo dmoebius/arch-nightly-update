@@ -114,7 +114,7 @@ sudo systemctl start arch-nightly-update-news-ack.service
 ## Uninstall
 
 ```bash
-sudo pacman -Rns arch-nightly-update
+sudo pacman -Rns arch-nightly-update   # also removes /var/lib/arch-nightly-update
 rm ~/.config/autostart/arch-nightly-update-tray.desktop
 ```
 

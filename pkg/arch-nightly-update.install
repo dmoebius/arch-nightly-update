@@ -10,3 +10,9 @@ post_install() {
 pre_remove() {
   systemctl disable --now arch-nightly-update.timer 2>/dev/null || true
 }
+
+post_remove() {
+  # Remove status, logs and the AUR build cache. The system user is kept
+  # (Arch convention: never reuse UIDs that may still own files).
+  rm -rf /var/lib/arch-nightly-update
+}
