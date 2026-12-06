@@ -10,7 +10,7 @@ depends=('python' 'python-pyqt6' 'libnotify' 'polkit' 'sudo' 'systemd' 'util-lin
 backup=('etc/arch-nightly-update.conf')
 install=arch-nightly-update.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('ae6afcc65039949929e3917048484a63a74fbf4a8a39786009b7386f8d69ead2')
 
 check() {
   cd "$pkgname-$pkgver"

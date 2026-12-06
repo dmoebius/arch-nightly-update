@@ -16,6 +16,6 @@ pkgbase = arch-nightly-update
 	depends = yay
 	backup = etc/arch-nightly-update.conf
 	source = arch-nightly-update-0.1.0.tar.gz::https://github.com/dmoebius/arch-nightly-update/archive/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = ae6afcc65039949929e3917048484a63a74fbf4a8a39786009b7386f8d69ead2
 
 pkgname = arch-nightly-update
