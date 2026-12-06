@@ -14,7 +14,6 @@ install:
 		data/$(NAME).service data/$(NAME).timer data/$(NAME)-news-ack.service
 	install -Dm644 data/$(NAME).sysusers $(DESTDIR)$(PREFIX)/lib/sysusers.d/$(NAME).conf
 	install -Dm644 data/$(NAME).tmpfiles $(DESTDIR)$(PREFIX)/lib/tmpfiles.d/$(NAME).conf
-	install -Dm644 data/$(NAME).rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-$(NAME).rules
 	install -Dm644 data/$(NAME)-tray.desktop $(DESTDIR)$(PREFIX)/share/applications/$(NAME)-tray.desktop
 	install -Dm644 data/$(NAME).conf $(DESTDIR)/etc/$(NAME).conf
 	install -dm750 $(DESTDIR)/etc/sudoers.d

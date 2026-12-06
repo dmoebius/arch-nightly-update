@@ -142,7 +142,7 @@ def icon_for(status):
 
 
 def start_service(unit):
-    # Allowed without password for local wheel users by the shipped polkit rule.
+    # systemd asks for the admin password via the KDE polkit agent.
     QProcess.startDetached("systemctl", ["start", "--no-block", unit])
 
 

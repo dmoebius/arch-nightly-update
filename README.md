@@ -27,7 +27,7 @@ arch-nightly-update.service  (root, non-interactive, blocks shutdown while runni
 arch-nightly-update-tray  (per user, KDE autostart)
   • tray icon shows the state (ok / hints / error / running)
   • one desktop notification per problematic run, with a "Details" button
-  • details window: summary + log of the last run + "Update now"
+  • details window: summary + log of the last run + "Update now" (asks for password)
 ```
 
 **Nothing is ever answered with "yes" that pacman would not answer with its default.**
@@ -56,7 +56,7 @@ menu (or run `arch-nightly-update-tray`). From then on it starts automatically a
 
 - KDE Plasma (the tray app uses Qt 6 / PyQt6 and `notify-send`)
 - `yay` for AUR support
-- Your user must be in group `wheel` to trigger "Update now" without a password.
+- "Update now" in the tray app asks for the administrator password (polkit).
 
 ## Configuration
 
@@ -95,8 +95,6 @@ cat /var/lib/arch-nightly-update/last-run.log           # log of the last run
   effectively root, as with any AUR helper.
 - **AUR PKGBUILD changes are installed without review.** You trust the maintainers of
   all your AUR packages. If you do not want that, set `AUR=false`.
-- A polkit rule allows local, active users of group `wheel` to *start* the two
-  update units without a password. Nothing else.
 
 ## Troubleshooting
 
@@ -133,7 +131,7 @@ Files:
 |------|---------|
 | `src/arch-nightly-update-run` | the update logic (root service) |
 | `src/arch-nightly-update-tray` | KDE tray app, notifications, details window, translations (en/de) |
-| `data/` | systemd units, sysusers/tmpfiles, sudoers, polkit rule, desktop file, config |
+| `data/` | systemd units, sysusers/tmpfiles, sudoers, desktop file, config |
 | `pkg/` | PKGBUILD and install script for the AUR |
 
 ## License
