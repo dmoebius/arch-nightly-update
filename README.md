@@ -27,7 +27,8 @@ arch-nightly-update.service  (root, non-interactive, blocks shutdown while runni
 arch-nightly-update-tray  (per user, KDE autostart)
   • tray icon shows the state (ok / hints / error / running)
   • one desktop notification per problematic run, with a "Details" button
-  • details window: summary + log of the last run + "Update now" (asks for password)
+  • details window: summary + log of the last run
+  • tray menu: "Show details", "Update now" (asks for password), "Quit"
 ```
 
 **Nothing is ever answered with "yes" that pacman would not answer with its default.**

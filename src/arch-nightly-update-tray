@@ -168,10 +168,7 @@ class DetailsWindow(QDialog):
         buttons = QDialogButtonBox()
         self.ack_button = QPushButton(tr("News read – update now"))
         self.ack_button.clicked.connect(lambda: start_service("arch-nightly-update-news-ack.service"))
-        self.update_button = QPushButton(tr("Update now"))
-        self.update_button.clicked.connect(lambda: start_service("arch-nightly-update.service"))
         buttons.addButton(self.ack_button, QDialogButtonBox.ButtonRole.ActionRole)
-        buttons.addButton(self.update_button, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.addButton(tr("Close"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(self.hide)
 
@@ -193,10 +190,7 @@ class DetailsWindow(QDialog):
             parts.append(tr("Last run: {time}", time=status["finished"].replace("T", " ")))
         self.summary.setText("<br>".join(parts))
 
-        running = bool(status) and status["state"] == "running"
         self.ack_button.setVisible(news)
-        self.update_button.setVisible(not news)
-        self.update_button.setEnabled(not running)
 
         try:
             text = LOG_FILE.read_text(errors="replace")
